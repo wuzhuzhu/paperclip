@@ -2203,6 +2203,49 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     expect(interactions.find((interaction) => interaction.id === toSecond.id)?.status).toBe("pending");
   });
 
+  it("supersedes an agent's own older pending confirmation only for the same user addressee", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Confirmations to different users");
+    const creatorAgentId = randomUUID();
+    await db.insert(agents).values(activeCodexAgentRow(creatorAgentId, companyId, "Creator", "engineer"));
+    const firstUserId = `paperclip-id:first-${randomUUID()}`;
+    const secondUserId = `paperclip-id:second-${randomUUID()}`;
+    await seedQuestionUser(companyId, firstUserId);
+    await seedQuestionUser(companyId, secondUserId);
+
+    const scope = { id: issueId, companyId };
+    const actor = { agentId: creatorAgentId };
+    const confirmation = (prompt: string, addresseeUserId?: string) => ({
+      kind: "request_confirmation" as const,
+      ...(addresseeUserId ? { addresseeUserId } : {}),
+      payload: { version: 1 as const, prompt },
+    });
+
+    const toFirst = await interactionsSvc.create(scope, confirmation("Confirm for first", firstUserId), actor);
+    const unaddressed = await interactionsSvc.create(scope, confirmation("Unaddressed confirmation"), actor);
+    const toSecond = await interactionsSvc.create(scope, confirmation("Confirm for second", secondUserId), actor);
+    expect(toFirst.addresseeUserId).toBe(firstUserId);
+    expect(toSecond.addresseeUserId).toBe(secondUserId);
+
+    let interactions = await interactionsSvc.listForIssue(issueId);
+    expect(interactions.find((interaction) => interaction.id === toFirst.id)?.status).toBe("pending");
+    expect(interactions.find((interaction) => interaction.id === unaddressed.id)?.status).toBe("pending");
+    expect(interactions.find((interaction) => interaction.id === toSecond.id)?.status).toBe("pending");
+
+    const replacementToFirst = await interactionsSvc.create(scope, confirmation("Newer confirm for first", firstUserId), actor);
+
+    interactions = await interactionsSvc.listForIssue(issueId);
+    expect(interactions.find((interaction) => interaction.id === toFirst.id)).toMatchObject({
+      status: "expired",
+      result: {
+        outcome: "superseded_by_newer_request",
+        supersededByInteractionId: replacementToFirst.id,
+      },
+    });
+    expect(interactions.find((interaction) => interaction.id === replacementToFirst.id)?.status).toBe("pending");
+    expect(interactions.find((interaction) => interaction.id === unaddressed.id)?.status).toBe("pending");
+    expect(interactions.find((interaction) => interaction.id === toSecond.id)?.status).toBe("pending");
+  });
+
   it("leaves exactly one pending ask_user_questions on the onboarding first task after probe cards and the real question arrive", async () => {
     const companyId = randomUUID();
     const goalId = randomUUID();
@@ -2404,6 +2447,52 @@ describeEmbeddedPostgres("issueThreadInteractionService", () => {
     const interactions = await interactionsSvc.listForIssue(issueId);
     expect(interactions.find((interaction) => interaction.id === addressedId)?.status).toBe("pending");
     expect(interactions.find((interaction) => interaction.id === unaddressedId)?.status).toBe("pending");
+  });
+
+  it("sweeps older pending confirmations only within the same user addressee", async () => {
+    const { companyId, issueId } = await seedConfirmationIssue("Historical confirmation sweep by user addressee");
+    const creatorAgentId = randomUUID();
+    await db.insert(agents).values(activeCodexAgentRow(creatorAgentId, companyId, "Creator", "engineer"));
+    const firstUserId = `paperclip-id:first-${randomUUID()}`;
+    const secondUserId = `paperclip-id:second-${randomUUID()}`;
+    await seedQuestionUser(companyId, firstUserId);
+    await seedQuestionUser(companyId, secondUserId);
+
+    const pendingConfirmation = (id: string, addresseeUserId: string, prompt: string, minute: number) => ({
+      id,
+      companyId,
+      issueId,
+      kind: "request_confirmation",
+      status: "pending",
+      continuationPolicy: "wake_assignee",
+      createdByAgentId: creatorAgentId,
+      addresseeUserId,
+      payload: { version: 1 as const, prompt },
+      createdAt: new Date(`2026-07-01T12:0${minute}:00.000Z`),
+      updatedAt: new Date(`2026-07-01T12:0${minute}:00.000Z`),
+    });
+    const olderToFirstId = randomUUID();
+    const toSecondId = randomUUID();
+    const newerToFirstId = randomUUID();
+    await db.insert(issueThreadInteractions).values([
+      pendingConfirmation(olderToFirstId, firstUserId, "Older draft for first", 0),
+      pendingConfirmation(toSecondId, secondUserId, "Draft for second", 1),
+      pendingConfirmation(newerToFirstId, firstUserId, "Newer draft for first", 2),
+    ]);
+
+    await expect(interactionsSvc.sweepSupersededPendingRequestConfirmations())
+      .resolves.toEqual({ expired: 1 });
+
+    const interactions = await interactionsSvc.listForIssue(issueId);
+    expect(interactions.find((interaction) => interaction.id === olderToFirstId)).toMatchObject({
+      status: "expired",
+      result: {
+        outcome: "superseded_by_newer_request",
+        supersededByInteractionId: newerToFirstId,
+      },
+    });
+    expect(interactions.find((interaction) => interaction.id === toSecondId)?.status).toBe("pending");
+    expect(interactions.find((interaction) => interaction.id === newerToFirstId)?.status).toBe("pending");
   });
 
   it("refuses to create an interaction on a closed issue", async () => {
