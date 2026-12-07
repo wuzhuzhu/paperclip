@@ -12,8 +12,12 @@ import {
   createDb, applyPendingMigrations,
   decisionQueueItems,
   decisionQueues,
+  decisions,
   decisionTriage,
   decisionTriageEvents,
+  heartbeatRuns,
+  issueApprovals,
+  issueRecoveryActions,
   issueThreadInteractions,
   issueWorkProducts,
   issues,
@@ -54,9 +58,13 @@ describeEmbeddedPostgres("decision queue routes", () => {
     await db.delete(decisionTriage);
     await db.delete(decisionQueues);
     await db.delete(activityLog);
+    await db.delete(decisions);
+    await db.delete(issueRecoveryActions);
+    await db.delete(issueApprovals);
     await db.delete(issueThreadInteractions);
     await db.delete(issueWorkProducts);
     await db.delete(approvals);
+    await db.delete(heartbeatRuns);
     await db.delete(issues);
     await db.delete(agents);
     await db.delete(companies);
@@ -542,5 +550,310 @@ describeEmbeddedPostgres("decision queue routes", () => {
       .send({ sourceKind: "approval", sourceId: randomUUID() })
       .expect(404);
     expect(unauthorized.body).toEqual(missing.body);
+  });
+
+  it("batches mixed-source authorization, filters hidden and unauthorized items, and keeps queue counts consistent", async () => {
+    const { companyId, agentId, issueId, interactionId, approvalId } = await seed();
+    const otherAgentId = randomUUID();
+    const privateIssueId = randomUUID();
+    const hiddenIssueId = randomUUID();
+    const linkedApprovalId = randomUUID();
+    const mixedApprovalId = randomUUID();
+    const ownRunId = randomUUID();
+    const otherRunId = randomUUID();
+    const privateIssueRunId = randomUUID();
+    const decisionId = randomUUID();
+    const recoveryId = randomUUID();
+    const hiddenInteractionId = randomUUID();
+
+    await db.insert(agents).values({
+      id: otherAgentId,
+      companyId,
+      name: "Specialist",
+      role: "engineer",
+      status: "error",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values([
+      {
+        id: privateIssueId,
+        companyId,
+        identifier: "DQC-2",
+        title: "Private rollout",
+        status: "in_review",
+        visibility: "private",
+        privacyRootIssueId: privateIssueId,
+        assigneeAgentId: otherAgentId,
+      },
+      {
+        id: hiddenIssueId,
+        companyId,
+        identifier: "DQC-3",
+        title: "Hidden review",
+        status: "in_review",
+        assigneeAgentId: agentId,
+        hiddenAt: new Date(),
+      },
+    ]);
+    await db.insert(issueThreadInteractions).values({
+      id: hiddenInteractionId,
+      companyId,
+      issueId: hiddenIssueId,
+      kind: "ask_user_questions",
+      status: "pending",
+      payload: { version: 1, questions: [] } as never,
+    });
+    await db.insert(approvals).values([
+      {
+        id: linkedApprovalId,
+        companyId,
+        type: "request_board_approval",
+        status: "pending",
+        payload: {},
+      },
+      {
+        id: mixedApprovalId,
+        companyId,
+        type: "request_board_approval",
+        status: "pending",
+        payload: {},
+      },
+    ]);
+    await db.insert(issueApprovals).values([
+      { companyId, issueId, approvalId: linkedApprovalId },
+      { companyId, issueId, approvalId: mixedApprovalId },
+      { companyId, issueId: privateIssueId, approvalId: mixedApprovalId },
+    ]);
+    await db.insert(heartbeatRuns).values([
+      {
+        id: ownRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        contextSnapshot: {},
+      },
+      {
+        id: otherRunId,
+        companyId,
+        agentId: otherAgentId,
+        status: "failed",
+        contextSnapshot: {},
+      },
+      {
+        id: privateIssueRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        contextSnapshot: { issueId: privateIssueId },
+      },
+    ]);
+    await db.insert(decisions).values({
+      id: decisionId,
+      companyId,
+      originAgentId: agentId,
+      originIssueId: issueId,
+      originRunId: ownRunId,
+      title: "Approve rollout",
+      body: "Confirm rollout order",
+      options: [{ id: "ship", label: "Ship", effects: [] }],
+      expiresAt: new Date(Date.now() + 86_400_000),
+      signedSpec: "signed-spec-fixture",
+      targetSnapshots: {},
+    });
+    await db.insert(issueRecoveryActions).values({
+      id: recoveryId,
+      companyId,
+      sourceIssueId: issueId,
+      kind: "stranded_assigned_issue",
+      status: "escalated",
+      ownerType: "board",
+      cause: "fixture",
+      fingerprint: "batch-visibility-recovery",
+      nextAction: "Inspect",
+    });
+
+    const bulkInteractions = Array.from({ length: 45 }, () => ({
+      id: randomUUID(),
+      companyId,
+      issueId,
+      kind: "ask_user_questions" as const,
+      status: "pending" as const,
+      payload: { version: 1, questions: [] } as never,
+    }));
+    await db.insert(issueThreadInteractions).values(bulkInteractions);
+
+    const board = boardActor(companyId);
+    const primaryCreated = await request(app(board))
+      .post(`/api/companies/${companyId}/decision-queues`)
+      .send({ key: "primary", title: "Primary" })
+      .expect(201);
+    const secondaryCreated = await request(app(board))
+      .post(`/api/companies/${companyId}/decision-queues`)
+      .send({ key: "secondary", title: "Secondary" })
+      .expect(201);
+
+    const primarySources = [
+      { sourceKind: "approval", sourceId: approvalId },
+      { sourceKind: "approval", sourceId: linkedApprovalId },
+      { sourceKind: "approval", sourceId: mixedApprovalId },
+      { sourceKind: "decision", sourceId: decisionId },
+      { sourceKind: "issue_thread_interaction", sourceId: interactionId },
+      { sourceKind: "issue_thread_interaction", sourceId: hiddenInteractionId },
+      { sourceKind: "recovery_action", sourceId: recoveryId },
+      { sourceKind: "review", sourceId: issueId },
+      { sourceKind: "review", sourceId: privateIssueId },
+      { sourceKind: "review", sourceId: hiddenIssueId },
+      { sourceKind: "blocker_attention", sourceId: issueId },
+      { sourceKind: "productivity_review", sourceId: issueId },
+      { sourceKind: "failed_run", sourceId: ownRunId },
+      { sourceKind: "failed_run", sourceId: otherRunId },
+      { sourceKind: "failed_run", sourceId: privateIssueRunId },
+      { sourceKind: "agent_error_alert", sourceId: otherAgentId },
+      { sourceKind: "join_request", sourceId: randomUUID() },
+      { sourceKind: "budget_alert", sourceId: randomUUID() },
+      { sourceKind: "review", sourceId: "invalid-non-uuid-source" },
+      ...bulkInteractions.map((row) => ({
+        sourceKind: "issue_thread_interaction",
+        sourceId: row.id,
+      })),
+    ];
+
+    await db.insert(decisionQueueItems).values([
+      ...primarySources.map((source) => ({
+        companyId,
+        queueId: primaryCreated.body.id as string,
+        sourceKind: source.sourceKind,
+        sourceId: source.sourceId,
+        addedByType: "system",
+      })),
+      {
+        companyId,
+        queueId: secondaryCreated.body.id as string,
+        sourceKind: "approval",
+        sourceId: approvalId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: secondaryCreated.body.id as string,
+        sourceKind: "review",
+        sourceId: issueId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: secondaryCreated.body.id as string,
+        sourceKind: "review",
+        sourceId: hiddenIssueId,
+        addedByType: "system",
+      },
+      {
+        companyId,
+        queueId: secondaryCreated.body.id as string,
+        sourceKind: "review",
+        sourceId: privateIssueId,
+        addedByType: "system",
+      },
+    ]);
+
+    const previousPrivacyMode = process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+    process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = "enforce";
+    try {
+      const boardListQueries: string[] = [];
+      const previousDebug = db.$client.options.debug;
+      let boardQueuesRes: request.Response;
+      let boardPrimaryItemsRes: request.Response;
+      let boardSecondaryItemsRes: request.Response;
+      try {
+        db.$client.options.debug = (_connection, text) => boardListQueries.push(text);
+        boardQueuesRes = await request(app(board))
+          .get(`/api/companies/${companyId}/decision-queues`)
+          .expect(200);
+      } finally {
+        db.$client.options.debug = previousDebug;
+      }
+
+      const boardItemsQueries: string[] = [];
+      try {
+        db.$client.options.debug = (_connection, text) => boardItemsQueries.push(text);
+        boardPrimaryItemsRes = await request(app(board))
+          .get(`/api/companies/${companyId}/decision-queues/primary/items`)
+          .expect(200);
+      } finally {
+        db.$client.options.debug = previousDebug;
+      }
+      boardSecondaryItemsRes = await request(app(board))
+        .get(`/api/companies/${companyId}/decision-queues/secondary/items`)
+        .expect(200);
+
+      expect(boardListQueries.length).toBeLessThan(20);
+      expect(boardItemsQueries.length).toBeLessThan(20);
+
+      const boardPrimaryQueue = boardQueuesRes.body.find(
+        (queue: { key: string }) => queue.key === "primary",
+      );
+      const boardSecondaryQueue = boardQueuesRes.body.find(
+        (queue: { key: string }) => queue.key === "secondary",
+      );
+      expect(boardPrimaryQueue.itemCount).toBe(boardPrimaryItemsRes.body.length);
+      expect(boardSecondaryQueue.itemCount).toBe(boardSecondaryItemsRes.body.length);
+      expect(boardSecondaryItemsRes.body).toHaveLength(3);
+      expect(
+        boardPrimaryItemsRes.body.some(
+          (item: { sourceId: string }) =>
+            item.sourceId === hiddenIssueId ||
+            item.sourceId === hiddenInteractionId ||
+            item.sourceId === "invalid-non-uuid-source",
+        ),
+      ).toBe(false);
+
+      const agent = agentActor(companyId, agentId);
+      const agentQueuesRes = await request(app(agent))
+        .get(`/api/companies/${companyId}/decision-queues`)
+        .expect(200);
+      const agentPrimaryItemsRes = await request(app(agent))
+        .get(`/api/companies/${companyId}/decision-queues/primary/items`)
+        .expect(200);
+      const agentSecondaryItemsRes = await request(app(agent))
+        .get(`/api/companies/${companyId}/decision-queues/secondary/items`)
+        .expect(200);
+
+      const agentPrimaryQueue = agentQueuesRes.body.find(
+        (queue: { key: string }) => queue.key === "primary",
+      );
+      const agentSecondaryQueue = agentQueuesRes.body.find(
+        (queue: { key: string }) => queue.key === "secondary",
+      );
+      expect(agentPrimaryQueue.itemCount).toBe(agentPrimaryItemsRes.body.length);
+      expect(agentSecondaryQueue.itemCount).toBe(agentSecondaryItemsRes.body.length);
+      expect(agentSecondaryItemsRes.body.map((item: { sourceId: string }) => item.sourceId)).toEqual([
+        issueId,
+      ]);
+
+      const agentVisibleSourceIds = new Set(
+        agentPrimaryItemsRes.body.map((item: { sourceId: string }) => item.sourceId),
+      );
+      expect(agentVisibleSourceIds.has(linkedApprovalId)).toBe(true);
+      expect(agentVisibleSourceIds.has(decisionId)).toBe(true);
+      expect(agentVisibleSourceIds.has(interactionId)).toBe(true);
+      expect(agentVisibleSourceIds.has(recoveryId)).toBe(true);
+      expect(agentVisibleSourceIds.has(ownRunId)).toBe(true);
+      expect(agentVisibleSourceIds.has(approvalId)).toBe(false);
+      expect(agentVisibleSourceIds.has(mixedApprovalId)).toBe(false);
+      expect(agentVisibleSourceIds.has(privateIssueId)).toBe(false);
+      expect(agentVisibleSourceIds.has(hiddenIssueId)).toBe(false);
+      expect(agentVisibleSourceIds.has(hiddenInteractionId)).toBe(false);
+      expect(agentVisibleSourceIds.has(otherRunId)).toBe(false);
+      expect(agentVisibleSourceIds.has(privateIssueRunId)).toBe(false);
+    } finally {
+      if (previousPrivacyMode === undefined) {
+        delete process.env.PAPERCLIP_ISSUE_PRIVACY_MODE;
+      } else {
+        process.env.PAPERCLIP_ISSUE_PRIVACY_MODE = previousPrivacyMode;
+      }
+    }
   });
 });
